@@ -68,6 +68,7 @@ function apiErrorMessage(code: string | undefined, t: Dict): string {
     case 'SESSION_COMPLETED': return t.errSessionCompleted
     case 'NO_GUESSES_REMAINING': return t.errNoGuesses
     case 'CITY_NOT_FOUND': return t.errCityNotFound
+    case 'RATE_LIMITED': return t.errRateLimited
     default: return t.errGeneric
   }
 }
@@ -255,14 +256,83 @@ function useElementSize() {
   return [ref, size] as const
 }
 
-async function getOrCreatePlayerId(): Promise<string> {
-  const stored = localStorage.getItem('maple-playerId')
-  if (stored) return stored
+const PLAYER_KEY = 'maple-playerId'
 
-  const res = await fetch('/api/player', { method: 'POST' })
-  const data = await res.json()
-  localStorage.setItem('maple-playerId', data.playerId)
+// localStorage throws in some privacy modes. Without it the player still gets
+// a game, just not one that survives a reload.
+function readPlayerId(): string | null {
+  try {
+    return localStorage.getItem(PLAYER_KEY)
+  } catch {
+    return null
+  }
+}
+
+function storePlayerId(id: string | null) {
+  try {
+    if (id) localStorage.setItem(PLAYER_KEY, id)
+    else localStorage.removeItem(PLAYER_KEY)
+  } catch {
+    // Not persisted; see readPlayerId.
+  }
+}
+
+/** A failed API call during start-up, carrying the server's error `code`. */
+class StartError extends Error {
+  readonly code: string | undefined
+  readonly step: 'player' | 'session'
+
+  constructor(code: string | undefined, step: 'player' | 'session') {
+    super(`${step} failed: ${code ?? 'no code'}`)
+    this.code = code
+    this.step = step
+  }
+}
+
+async function postJson(url: string, body?: object) {
+  const res = await fetch(url, {
+    method: 'POST',
+    ...(body && {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  })
+  const data = await res.json().catch(() => ({}))
+  return { ok: res.ok, data }
+}
+
+// /api/player is limited to a few new players per network per hour, so this
+// can fail on a busy shared network. It used to store whatever came back,
+// which on a 429 was the string "undefined": every such browser then played
+// as one shared player. Only a real id is ever stored now.
+async function mintPlayerId(): Promise<string> {
+  const { ok, data } = await postJson('/api/player')
+  if (!ok || typeof data.playerId !== 'string') throw new StartError(data.code, 'player')
+  storePlayerId(data.playerId)
   return data.playerId
+}
+
+async function startSession() {
+  const stored = readPlayerId()
+  let { ok, data } = await postJson('/api/session', { playerId: stored ?? await mintPlayerId() })
+
+  // The server no longer adopts ids it did not issue: a stored id it does not
+  // know, or one it rejects outright (such as that "undefined"), is replaced
+  // by a fresh player rather than leaving this browser stuck.
+  if (!ok && stored && (data.code === 'PLAYER_NOT_FOUND' || data.code === 'INVALID_REQUEST')) {
+    storePlayerId(null)
+    ;({ ok, data } = await postJson('/api/session', { playerId: await mintPlayerId() }))
+  }
+
+  if (!ok) throw new StartError(data.code, 'session')
+  return data
+}
+
+function startErrorMessage(err: unknown, t: Dict): string {
+  if (err instanceof StartError && err.code === 'RATE_LIMITED') {
+    return err.step === 'player' ? t.errTooManyPlayers : t.errRateLimited
+  }
+  return t.errFailedSession
 }
 
 function App() {
@@ -270,7 +340,9 @@ function App() {
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [cities, setCities] = useState<CityOption[]>([])
   const [guesses, setGuesses] = useState<GuessResult[]>([])
-  const [error, setError] = useState<string | null>(null)
+  // Held as a lookup rather than a string, so a message already on screen
+  // follows a language switch instead of staying in the old language.
+  const [error, setError] = useState<((t: Dict) => string) | null>(null)
   const [gameOver, setGameOver] = useState(false)
   const [won, setWon] = useState(false)
   const [answer, setAnswer] = useState<Answer | null>(null)
@@ -358,14 +430,7 @@ function App() {
   useEffect(() => {
     async function init() {
       try {
-        const playerId = await getOrCreatePlayerId()
-
-        const res = await fetch('/api/session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ playerId }),
-        })
-        const data = await res.json()
+        const data = await startSession()
 
         setSessionId(data.sessionId)
         setPuzzleDate(data.puzzleDate)
@@ -382,16 +447,13 @@ function App() {
           setWon(data.won)
           setAnswer(data.answer ?? null)
         }
-      } catch {
-        setError(t.errFailedSession)
+      } catch (err) {
+        setError(() => (t: Dict) => startErrorMessage(err, t))
       } finally {
         setLoading(false)
       }
     }
     init()
-    // Mount-only: session init runs once. `t` is read for the failure message
-    // but must not re-trigger init on a language switch.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   async function submitGuess(guess: { cityId?: number; cityName: string }) {
@@ -409,7 +471,7 @@ function App() {
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
-        setError(apiErrorMessage(err.code, t))
+        setError(() => (t: Dict) => apiErrorMessage(err.code, t))
         return
       }
 
@@ -427,7 +489,7 @@ function App() {
         setShowModal(true)
       }
     } catch {
-      setError(t.errNetwork)
+      setError(() => (t: Dict) => t.errNetwork)
     } finally {
       setLoading(false)
     }
@@ -493,7 +555,9 @@ function App() {
           <CityAutocomplete
             cities={cities}
             guessedNames={guessedNames}
-            disabled={loading}
+            // No session means nowhere to send a guess: say so (the error
+            // below) rather than offer an input that silently does nothing.
+            disabled={loading || !sessionId}
             onSubmit={submitGuess}
           />
           <p className="guesses-left">
@@ -515,7 +579,7 @@ function App() {
         />
       )}
 
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error">{error(t)}</p>}
 
       <div className="game-body">
       <div className="map-container" ref={mapRef}>

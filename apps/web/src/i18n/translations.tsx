@@ -34,6 +34,10 @@ export interface Dict {
   errSessionCompleted: string
   errNoGuesses: string
   errCityNotFound: string
+  // RATE_LIMITED (a 429): general, and when minting a new player, whose limit
+  // is a few per network per hour
+  errRateLimited: string
+  errTooManyPlayers: string
 
   // Guess table
   thNum: string
@@ -110,6 +114,8 @@ const en: Dict = {
   errSessionCompleted: "You've already finished today's puzzle.",
   errNoGuesses: 'No guesses left for today.',
   errCityNotFound: "That city isn't in the list.",
+  errRateLimited: 'Too many requests. Wait a minute and try again.',
+  errTooManyPlayers: 'Too many new players from your network this hour. Try again later.',
 
   thNum: '#',
   thCity: 'City',
@@ -195,6 +201,8 @@ const fr: Dict = {
   errSessionCompleted: 'Vous avez déjà terminé le casse-tête d’aujourd’hui.',
   errNoGuesses: 'Plus d’essais pour aujourd’hui.',
   errCityNotFound: 'Cette ville n’est pas dans la liste.',
+  errRateLimited: 'Trop de requêtes. Attendez une minute et réessayez.',
+  errTooManyPlayers: 'Trop de nouveaux joueurs depuis votre réseau cette heure-ci. Réessayez plus tard.',
 
   thNum: '#',
   thCity: 'Ville',

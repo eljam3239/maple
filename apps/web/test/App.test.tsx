@@ -130,6 +130,79 @@ describe('App — starting a game', () => {
     expect(await screen.findByText(t.errFailedSession)).toBeInTheDocument()
   })
 
+  it('shows why the session failed instead of a board that ignores guesses', async () => {
+    mockApi({ '/api/session': { status: 400, payload: { code: 'MISSING_FIELDS' } } })
+    const user = renderApp()
+    expect(await screen.findByText(t.errFailedSession)).toBeInTheDocument()
+    await user.type((await ready()), 'montreal')
+    expect(screen.getByRole('button', { name: t.guessBtn })).toBeDisabled()
+  })
+
+  it('stores no player and says why when the network has used up new players', async () => {
+    // Shared networks (schools, offices, mobile carriers) hit the hourly cap.
+    // This used to store the string "undefined" and silently join a game that
+    // every other such browser shared.
+    const fetchMock = mockApi({
+      '/api/player': { status: 429, payload: { statusCode: 429, code: 'RATE_LIMITED' } },
+    })
+    renderApp()
+
+    expect(await screen.findByText(t.errTooManyPlayers)).toBeInTheDocument()
+    expect(localStorage.getItem('maple-playerId')).toBeNull()
+    expect(fetchMock.mock.calls.some(c => String(c[0]).includes('/api/session'))).toBe(false)
+  })
+
+  it('treats a player response without an id as a failure, not an id', async () => {
+    mockApi({ '/api/player': {} })
+    renderApp()
+    expect(await screen.findByText(t.errFailedSession)).toBeInTheDocument()
+    expect(localStorage.getItem('maple-playerId')).toBeNull()
+  })
+
+  it.each([
+    ['an id the server does not know', 'cunknownplayer0000000001', 'PLAYER_NOT_FOUND'],
+    ['the "undefined" an older version stored', 'undefined', 'INVALID_REQUEST'],
+  ])('replaces %s with a fresh player', async (_label, stale, code) => {
+    localStorage.setItem('maple-playerId', stale)
+    let sessionCalls = 0
+    const fetchMock = mockApi({
+      '/api/session': () => (++sessionCalls === 1 ? { status: 400, payload: { code } } : SESSION),
+    })
+    renderApp()
+    await ready()
+
+    expect(localStorage.getItem('maple-playerId')).toBe('p1')
+    const bodies = fetchMock.mock.calls
+      .filter(c => String(c[0]).includes('/api/session'))
+      .map(c => JSON.parse(c[1]!.body as string))
+    expect(bodies).toEqual([{ playerId: stale }, { playerId: 'p1' }])
+    expect(screen.queryByText(t.errFailedSession)).not.toBeInTheDocument()
+  })
+
+  it('mints a replacement player only once, even if that one is refused too', async () => {
+    localStorage.setItem('maple-playerId', 'cunknownplayer0000000001')
+    const fetchMock = mockApi({
+      '/api/session': { status: 400, payload: { code: 'PLAYER_NOT_FOUND' } },
+    })
+    renderApp()
+
+    expect(await screen.findByText(t.errFailedSession)).toBeInTheDocument()
+    expect(fetchMock.mock.calls.filter(c => String(c[0]).includes('/api/player'))).toHaveLength(1)
+  })
+
+  it('still starts a game when the browser blocks localStorage', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied') })
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied') })
+    try {
+      mockApi()
+      renderApp()
+      await ready()
+      expect(screen.queryByText(t.errFailedSession)).not.toBeInTheDocument()
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
   it('still lets the game start when the city list fails to load', async () => {
     mockApi({ '/api/cities': () => { throw new Error('offline') } })
     renderApp()
@@ -187,6 +260,16 @@ describe('App — playing', () => {
     await user.keyboard('{Escape}{Enter}')
 
     expect(await screen.findByText(t.errCityNotFound)).toBeInTheDocument()
+  })
+
+  it('asks the player to slow down when a guess is rate limited', async () => {
+    mockApi({ '/api/guess': { status: 429, payload: { statusCode: 429, code: 'RATE_LIMITED' } } })
+    const user = renderApp()
+    const input = await ready()
+
+    await user.type(input, 'montreal{Enter}')
+
+    expect(await screen.findByText(t.errRateLimited)).toBeInTheDocument()
   })
 
   it('reports a network failure without losing the board', async () => {
@@ -274,5 +357,18 @@ describe('App — language', () => {
 
     expect(await screen.findByText(dicts.fr.guessesLeft(MAX_GUESSES, MAX_GUESSES))).toBeInTheDocument()
     expect(document.documentElement.lang).toBe('fr')
+  })
+
+  it('translates an error already on screen when the language changes', async () => {
+    mockApi({
+      '/api/player': { status: 429, payload: { statusCode: 429, code: 'RATE_LIMITED' } },
+    })
+    const user = renderApp()
+    expect(await screen.findByText(t.errTooManyPlayers)).toBeInTheDocument()
+
+    await user.selectOptions(screen.getByLabelText(t.languageLabel), 'fr')
+
+    expect(await screen.findByText(dicts.fr.errTooManyPlayers)).toBeInTheDocument()
+    expect(screen.queryByText(t.errTooManyPlayers)).not.toBeInTheDocument()
   })
 })
