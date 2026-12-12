@@ -186,7 +186,7 @@ describe('App — starting a game', () => {
     })
     renderApp()
 
-    expect(await screen.findByText(t.errFailedSession)).toBeInTheDocument()
+    expect(await screen.findByText(t.errPlayerNotFound)).toBeInTheDocument()
     expect(fetchMock.mock.calls.filter(c => String(c[0]).includes('/api/player'))).toHaveLength(1)
   })
 
@@ -260,6 +260,17 @@ describe('App — playing', () => {
     await user.keyboard('{Escape}{Enter}')
 
     expect(await screen.findByText(t.errCityNotFound)).toBeInTheDocument()
+  })
+
+  it('explains a guess the server rejected as malformed instead of a generic failure', async () => {
+    mockApi({ '/api/guess': { status: 400, payload: { code: 'INVALID_REQUEST' } } })
+    const user = renderApp()
+    const input = await ready()
+
+    await user.type(input, 'montreal{Enter}')
+
+    expect(await screen.findByText(t.errInvalidRequest)).toBeInTheDocument()
+    expect(screen.queryByText(t.errGeneric)).not.toBeInTheDocument()
   })
 
   it('asks the player to slow down when a guess is rate limited', async () => {

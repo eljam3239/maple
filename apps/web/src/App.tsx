@@ -69,6 +69,8 @@ function apiErrorMessage(code: string | undefined, t: Dict): string {
     case 'NO_GUESSES_REMAINING': return t.errNoGuesses
     case 'CITY_NOT_FOUND': return t.errCityNotFound
     case 'RATE_LIMITED': return t.errRateLimited
+    case 'PLAYER_NOT_FOUND': return t.errPlayerNotFound
+    case 'INVALID_REQUEST': return t.errInvalidRequest
     default: return t.errGeneric
   }
 }
@@ -329,8 +331,9 @@ async function startSession() {
 }
 
 function startErrorMessage(err: unknown, t: Dict): string {
-  if (err instanceof StartError && err.code === 'RATE_LIMITED') {
-    return err.step === 'player' ? t.errTooManyPlayers : t.errRateLimited
+  if (err instanceof StartError) {
+    if (err.code === 'RATE_LIMITED') return err.step === 'player' ? t.errTooManyPlayers : t.errRateLimited
+    if (err.code === 'PLAYER_NOT_FOUND' || err.code === 'INVALID_REQUEST') return apiErrorMessage(err.code, t)
   }
   return t.errFailedSession
 }

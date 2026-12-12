@@ -38,6 +38,8 @@ export interface Dict {
   // is a few per network per hour
   errRateLimited: string
   errTooManyPlayers: string
+  errPlayerNotFound: string
+  errInvalidRequest: string
 
   // Guess table
   thNum: string
@@ -116,6 +118,8 @@ const en: Dict = {
   errCityNotFound: "That city isn't in the list.",
   errRateLimited: 'Too many requests. Wait a minute and try again.',
   errTooManyPlayers: 'Too many new players from your network this hour. Try again later.',
+  errPlayerNotFound: "We couldn't find your player. Reload to start fresh.",
+  errInvalidRequest: "The server didn't understand that request. Reload and try again.",
 
   thNum: '#',
   thCity: 'City',
@@ -203,6 +207,8 @@ const fr: Dict = {
   errCityNotFound: 'Cette ville n’est pas dans la liste.',
   errRateLimited: 'Trop de requêtes. Attendez une minute et réessayez.',
   errTooManyPlayers: 'Trop de nouveaux joueurs depuis votre réseau cette heure-ci. Réessayez plus tard.',
+  errPlayerNotFound: 'Joueur introuvable. Rechargez pour recommencer.',
+  errInvalidRequest: 'Le serveur n’a pas compris cette requête. Rechargez et réessayez.',
 
   thNum: '#',
   thCity: 'Ville',
