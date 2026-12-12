@@ -2,14 +2,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_GUESSES } from "@maple/types";
 import { GameError } from "../src/errors";
 
-const { prisma } = vi.hoisted(() => ({
-  prisma: {
-    gameSession: { findUnique: vi.fn(), update: vi.fn() },
-    guess: { count: vi.fn(), create: vi.fn() },
-    city: { findFirst: vi.fn(), findUnique: vi.fn() },
+// `tx` is the client inside prisma.$transaction: the session row lock, the
+// guess count, the insert and the completion all go through it.
+const { prisma, tx } = vi.hoisted(() => {
+  const tx = {
     $queryRaw: vi.fn(),
-  },
-}));
+    guess: { count: vi.fn(), create: vi.fn() },
+    gameSession: { update: vi.fn() },
+  };
+  return {
+    tx,
+    prisma: {
+      gameSession: { findUnique: vi.fn() },
+      city: { findFirst: vi.fn(), findUnique: vi.fn() },
+      $queryRaw: vi.fn(),
+      $transaction: vi.fn(),
+    },
+  };
+});
 vi.mock("../src/db", () => ({ prisma }));
 
 const EMPTY_STATS = {
@@ -49,12 +59,15 @@ function arrange(opts: {
       ? { id: "s1", playerId: "p1", targetCityId: target.id, completed }
       : null,
   );
-  prisma.guess.count.mockResolvedValue(priorGuesses);
   prisma.city.findFirst.mockResolvedValue(guessed);
   prisma.city.findUnique.mockResolvedValue(target);
-  prisma.guess.create.mockResolvedValue({});
-  prisma.gameSession.update.mockResolvedValue({});
   prisma.$queryRaw.mockResolvedValue([]);
+  prisma.$transaction.mockImplementation(async (fn: (t: typeof tx) => unknown) => fn(tx));
+  // The locked re-read of the session row inside the transaction.
+  tx.$queryRaw.mockResolvedValue(sessionExists ? [{ completed }] : []);
+  tx.guess.count.mockResolvedValue(priorGuesses);
+  tx.guess.create.mockResolvedValue({});
+  tx.gameSession.update.mockResolvedValue({});
 }
 
 beforeEach(() => vi.clearAllMocks());
@@ -80,7 +93,17 @@ describe("evaluateGuess — rejections", () => {
     await expect(evaluateGuess("s1", { cityId: 2 })).rejects.toMatchObject({
       code: "NO_GUESSES_REMAINING",
     });
-    expect(prisma.guess.create).not.toHaveBeenCalled();
+    expect(tx.guess.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects a guess that lost the race to the game's final guess", async () => {
+    // Read as open before the lock, but finished by the time the lock is held.
+    arrange({ target: TORONTO, guessed: MONTREAL });
+    tx.$queryRaw.mockResolvedValue([{ completed: true }]);
+    await expect(evaluateGuess("s1", { cityId: 2 })).rejects.toMatchObject({
+      code: "SESSION_COMPLETED",
+    });
+    expect(tx.guess.create).not.toHaveBeenCalled();
   });
 
   it("rejects a city that is not in the guessable pool", async () => {
@@ -98,8 +121,8 @@ describe("evaluateGuess — rejections", () => {
   it("records nothing when the guess is rejected", async () => {
     arrange({ target: TORONTO, guessed: MONTREAL, sessionExists: false });
     await expect(evaluateGuess("s1", { cityId: 2 })).rejects.toThrow();
-    expect(prisma.guess.create).not.toHaveBeenCalled();
-    expect(prisma.gameSession.update).not.toHaveBeenCalled();
+    expect(tx.guess.create).not.toHaveBeenCalled();
+    expect(tx.gameSession.update).not.toHaveBeenCalled();
   });
 });
 
@@ -196,7 +219,7 @@ describe("evaluateGuess — persistence", () => {
   it("records the guess with its derived hints", async () => {
     arrange({ target: MONTREAL, guessed: TORONTO });
     await evaluateGuess("s1", { cityId: 1 });
-    expect(prisma.guess.create).toHaveBeenCalledWith({
+    expect(tx.guess.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         sessionId: "s1", cityId: 1, correct: false, direction: "E",
       }),
@@ -206,7 +229,7 @@ describe("evaluateGuess — persistence", () => {
   it("closes the session and returns stats when the game ends", async () => {
     arrange({ target: TORONTO, guessed: TORONTO });
     const res = await evaluateGuess("s1", { cityId: 1 });
-    expect(prisma.gameSession.update).toHaveBeenCalledWith({
+    expect(tx.gameSession.update).toHaveBeenCalledWith({
       where: { id: "s1" }, data: { completed: true },
     });
     expect(res.stats).toEqual(EMPTY_STATS);
@@ -215,8 +238,45 @@ describe("evaluateGuess — persistence", () => {
   it("leaves the session open and withholds stats mid-game", async () => {
     arrange({ target: TORONTO, guessed: MONTREAL });
     const res = await evaluateGuess("s1", { cityId: 2 });
-    expect(prisma.gameSession.update).not.toHaveBeenCalled();
+    expect(tx.gameSession.update).not.toHaveBeenCalled();
     expect(res.stats).toBeUndefined();
+  });
+
+  it("holds the cap when guesses arrive at once, and the last allowed one ends the game", async () => {
+    // Model Postgres: FOR UPDATE on the session row makes transactions on one
+    // session run one after another, and the store only changes inside them.
+    arrange({ target: TORONTO, guessed: MONTREAL });
+    const stored: unknown[] = [];
+    let completed = false;
+    let queue: Promise<unknown> = Promise.resolve();
+    prisma.$transaction.mockImplementation((fn: (t: typeof tx) => Promise<unknown>) => {
+      const run = queue.then(() => fn(tx));
+      queue = run.catch(() => undefined);
+      return run;
+    });
+    tx.$queryRaw.mockImplementation(async () => [{ completed }]);
+    tx.guess.count.mockImplementation(async () => stored.length);
+    tx.guess.create.mockImplementation(async ({ data }: { data: unknown }) => {
+      await new Promise((r) => setTimeout(r, 0));
+      stored.push(data);
+    });
+    tx.gameSession.update.mockImplementation(async () => {
+      completed = true;
+    });
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 40 }, () => evaluateGuess("s1", { cityId: 2 })),
+    );
+
+    const accepted = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+    expect(stored).toHaveLength(MAX_GUESSES);
+    expect(accepted).toHaveLength(MAX_GUESSES);
+    expect(accepted.filter((r) => r.gameOver)).toHaveLength(1);
+    expect(accepted.map((r) => r.guessesRemaining).sort((a, b) => a - b)[0]).toBe(0);
+    expect(completed).toBe(true);
+    for (const r of results) {
+      if (r.status === "rejected") expect(r.reason).toMatchObject({ code: "SESSION_COMPLETED" });
+    }
   });
 });
 

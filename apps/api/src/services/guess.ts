@@ -18,16 +18,10 @@ export async function evaluateGuess(
     throw new GameError("SESSION_NOT_FOUND", "Session not found");
   }
 
+  // A cheap early answer for the common case. The check that holds under
+  // concurrency is the locked one in step 5, which also enforces the cap.
   if (session.completed) {
     throw new GameError("SESSION_COMPLETED", "Session already completed");
-  }
-
-  // Enforce the per-puzzle guess cap. Reaching MAX_GUESSES ends the game as a
-  // loss (handled below), so a further guess should never arrive — but guard
-  // anyway in case a client submits past the limit.
-  const priorGuesses = await prisma.guess.count({ where: { sessionId } });
-  if (priorGuesses >= MAX_GUESSES) {
-    throw new GameError("NO_GUESSES_REMAINING", "No guesses remaining");
   }
 
   // 2. Look up the guessed city. The client normally sends an id (picked from
@@ -85,31 +79,54 @@ export async function evaluateGuess(
     targetCity.longitude
   );
 
-  // 5. Save the guess
-  await prisma.guess.create({
-    data: {
-      sessionId,
-      cityId: guessedCity.id,
-      distanceKm: distance,
-      direction,
-      correct,
-    },
+  // 5. Save the guess and resolve end-of-game in one transaction that holds
+  // the session row lock. Without it, guesses sent in parallel all read the
+  // same count before any of them is stored: the 13-guess cap was exceeded (40
+  // parallel guesses were all accepted), and no request saw itself as the 13th,
+  // so the session never completed and the answer was never revealed. With the
+  // lock, concurrent guesses on one session queue up and each sees the last.
+  // The game is over when solved, or when this guess exhausts the MAX_GUESSES
+  // budget (a loss).
+  const { guessesUsed, gameOver } = await prisma.$transaction(async (tx) => {
+    const [locked] = await tx.$queryRaw<Array<{ completed: boolean }>>`
+      SELECT completed FROM "GameSession" WHERE id = ${sessionId} FOR UPDATE`;
+    if (!locked) {
+      throw new GameError("SESSION_NOT_FOUND", "Session not found");
+    }
+    if (locked.completed) {
+      throw new GameError("SESSION_COMPLETED", "Session already completed");
+    }
+
+    const priorGuesses = await tx.guess.count({ where: { sessionId } });
+    if (priorGuesses >= MAX_GUESSES) {
+      throw new GameError("NO_GUESSES_REMAINING", "No guesses remaining");
+    }
+
+    await tx.guess.create({
+      data: {
+        sessionId,
+        cityId: guessedCity.id,
+        distanceKm: distance,
+        direction,
+        correct,
+      },
+    });
+
+    const used = priorGuesses + 1;
+    const over = correct || used >= MAX_GUESSES;
+    if (over) {
+      await tx.gameSession.update({
+        where: { id: sessionId },
+        data: { completed: true },
+      });
+    }
+    return { guessesUsed: used, gameOver: over };
   });
 
-  // 6. Resolve end-of-game. The game is over when solved, or when this guess
-  // exhausts the MAX_GUESSES budget (a loss).
-  const guessesUsed = priorGuesses + 1;
   const guessesRemaining = MAX_GUESSES - guessesUsed;
-  const gameOver = correct || guessesRemaining <= 0;
 
-  let stats = undefined;
-  if (gameOver) {
-    await prisma.gameSession.update({
-      where: { id: sessionId },
-      data: { completed: true },
-    });
-    stats = await computeStats(session.playerId);
-  }
+  // Read after the commit, so the finished game is counted.
+  const stats = gameOver ? await computeStats(session.playerId) : undefined;
 
   let populationHint: "larger" | "smaller" | "equal" = "equal";
   if (guessedCity.population < targetCity.population) populationHint = "larger";
