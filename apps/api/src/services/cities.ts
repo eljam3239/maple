@@ -43,8 +43,9 @@ export interface CityListCache {
  * so a list kept forever would make players submit ids that point at the wrong
  * cities. Instead, every few minutes a request checks a fingerprint of the
  * guessable pool (row count and highest id; about 1 KB on the wire, so roughly
- * 10 MB a month per machine) and reloads the full list only when it differs. A reseed always raises the highest id,
- * because Postgres sequences do not rewind on delete.
+ * 10 MB a month per machine) and reloads the full list only when it differs.
+ * A reseed always raises the highest id, because Postgres sequences do not
+ * rewind on delete.
  *
  * Why memory rather than a static JSON file built at build or seed time: the
  * ids are assigned by the database at seed time, so a file built from the
