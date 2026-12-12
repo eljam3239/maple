@@ -7,13 +7,14 @@ import Fastify, {
   type FastifyReply,
   type FastifyRequest,
 } from "fastify";
+import compress from "@fastify/compress";
 import rateLimit, { normalizeIP } from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import { GameError } from "./errors";
 import { prisma } from "./db";
 import { evaluateGuess } from "./services/guess";
 import { createPlayer, getOrCreateSession } from "./services/session";
-import { listCities } from "./services/cities";
+import { createCityListCache } from "./services/cities";
 
 export interface BuildOptions {
   /** Fastify's request logger. Off in tests, on in the real server. */
@@ -140,6 +141,21 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
       }),
   });
 
+  // Compress responses: the city list (~190 KB of JSON) and the province
+  // outlines (~700 KB of GeoJSON) shrink to a fifth or less, which is most of
+  // what a first visit downloads. Registered before every route, including
+  // the static ones below, because it attaches itself to routes as they are
+  // added. Brotli runs at the plugin's quality 4 (about 6 ms for the outlines);
+  // maximum quality saves another quarter but takes over half a second each.
+  //
+  // Request decompression stays off: the client never sends compressed
+  // bodies, and inflating them would only give a script a cheap way to make
+  // this process spend CPU.
+  await app.register(compress, {
+    encodings: ["br", "gzip"],
+    globalDecompression: false,
+  });
+
   await app.register(async (api) => {
     // A body that fails its route schema becomes a GameError, so it gets the
     // same {code, error} shape as every other rejection. A missing field keeps
@@ -185,9 +201,24 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
       return { status: "maple-map API running", db: dbState };
     });
 
+    // Served from memory (see createCityListCache) with a strong ETag.
+    // `no-cache` makes the browser revalidate on every load instead of reusing
+    // its copy blindly: a reseed reassigns city ids, and a stale list would
+    // submit guesses for the wrong cities. An unchanged list costs a bodiless
+    // 304 rather than the whole list again.
+    const cityList = createCityListCache({
+      onStaleServed: (err) =>
+        app.log.error({ err }, "could not revalidate the city list; serving the cached copy"),
+    });
+
     api.get("/cities", async (req, res) => {
       try {
-        res.send(await listCities());
+        const { body, etag } = await cityList.get();
+        res.header("cache-control", "public, no-cache").header("etag", etag);
+        if (matchesEtag(req.headers["if-none-match"], etag)) {
+          return res.status(304).send();
+        }
+        return res.type("application/json; charset=utf-8").send(body);
       } catch (err) {
         return fail(res, err);
       }
@@ -245,4 +276,17 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
   }
 
   return app;
+}
+
+/**
+ * Whether an If-None-Match header names this ETag.
+ *
+ * If-None-Match uses weak comparison (RFC 9110, section 13.1.2), so a `W/`
+ * prefix is ignored. That also covers proxies that weaken the tag when they
+ * re-encode the body.
+ */
+function matchesEtag(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  return header.split(",").some((tag) => tag.trim().replace(/^W\//, "") === etag);
 }

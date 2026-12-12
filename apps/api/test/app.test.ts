@@ -1,20 +1,23 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { GameError } from "../src/errors";
 
-const { prisma } = vi.hoisted(() => ({ prisma: { $queryRaw: vi.fn() } }));
+// The city list's cache is exercised for real, so its queries are mocked at
+// the Prisma level rather than by stubbing the service.
+const { prisma } = vi.hoisted(() => ({
+  prisma: { $queryRaw: vi.fn(), city: { findMany: vi.fn(), aggregate: vi.fn() } },
+}));
 vi.mock("../src/db", () => ({ prisma }));
 
-const { listCities, createPlayer, getOrCreateSession, evaluateGuess } = vi.hoisted(() => ({
-  listCities: vi.fn(),
+const { createPlayer, getOrCreateSession, evaluateGuess } = vi.hoisted(() => ({
   createPlayer: vi.fn(),
   getOrCreateSession: vi.fn(),
   evaluateGuess: vi.fn(),
 }));
-vi.mock("../src/services/cities", () => ({ listCities }));
 vi.mock("../src/services/session", () => ({ createPlayer, getOrCreateSession }));
 vi.mock("../src/services/guess", () => ({ evaluateGuess }));
 
@@ -26,10 +29,24 @@ const SESSION = "cmxjnpchf0020t6ul1a2b3c4d";
 
 let app: FastifyInstance;
 
+// Enough rows to cross the compression threshold, like the real ~2,750.
+const CITIES = Array.from({ length: 200 }, (_, i) => ({
+  id: i + 1,
+  name: `City ${i + 1}`,
+  province: "Ontario",
+  aliases: [],
+}));
+
+/** What prisma.city.aggregate resolves to for the guessable-pool fingerprint. */
+function fingerprint(count: number, maxId: number) {
+  return { _count: { _all: count }, _max: { id: maxId } };
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   prisma.$queryRaw.mockResolvedValue([{ "?column?": 1 }]);
-  listCities.mockResolvedValue([]);
+  prisma.city.findMany.mockResolvedValue(CITIES);
+  prisma.city.aggregate.mockResolvedValue(fingerprint(CITIES.length, 2750));
   createPlayer.mockResolvedValue({ playerId: PLAYER });
   getOrCreateSession.mockResolvedValue({ sessionId: SESSION, guesses: [] });
   evaluateGuess.mockResolvedValue({ correct: false });
@@ -74,11 +91,102 @@ describe("GET /api/health", () => {
 });
 
 describe("GET /api/cities", () => {
+  const get = (headers: Record<string, string> = {}) =>
+    app.inject({ method: "GET", url: "/api/cities", headers });
+
   it("serves the guessable list", async () => {
-    listCities.mockResolvedValue([{ id: 1, name: "Toronto", province: "Ontario", aliases: [] }]);
-    const res = await app.inject({ method: "GET", url: "/api/cities" });
+    prisma.city.findMany.mockResolvedValue([{ id: 1, name: "Toronto", province: "Ontario", aliases: [] }]);
+    const res = await get();
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toHaveLength(1);
+    expect(res.headers["content-type"]).toBe("application/json; charset=utf-8");
+    expect(res.json()).toEqual([{ id: 1, name: "Toronto", province: "Ontario", aliases: [] }]);
+  });
+
+  it("reads the list from the database once, not on every page load", async () => {
+    // Querying it per load moved ~140 KB out of Supabase each time, enough to
+    // exhaust the Free Plan's egress quota with ordinary traffic.
+    for (let i = 0; i < 5; i++) expect((await get()).statusCode).toBe(200);
+    expect(prisma.city.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets the browser revalidate with a strong ETag instead of downloading it again", async () => {
+    const first = await get();
+    const etag = first.headers.etag as string;
+    expect(etag).toMatch(/^"[A-Za-z0-9_-]+"$/);
+    expect(first.headers["cache-control"]).toBe("public, no-cache");
+
+    const again = await get({ "if-none-match": etag });
+    expect(again.statusCode).toBe(304);
+    expect(again.body).toBe("");
+    expect(again.headers.etag).toBe(etag);
+
+    // Weak comparison applies, and any listed tag may match.
+    expect((await get({ "if-none-match": `"other", W/${etag}` })).statusCode).toBe(304);
+    expect((await get({ "if-none-match": '"other"' })).statusCode).toBe(200);
+  });
+
+  it("compresses the list for browsers that accept it", async () => {
+    const plain = await get();
+
+    const br = await get({ "accept-encoding": "br, gzip" });
+    expect(br.headers["content-encoding"]).toBe("br");
+    expect(br.headers.vary).toContain("accept-encoding");
+    expect(br.rawPayload.length).toBeLessThan(plain.rawPayload.length / 3);
+    expect(zlib.brotliDecompressSync(br.rawPayload).toString()).toBe(plain.body);
+
+    const gzip = await get({ "accept-encoding": "gzip" });
+    expect(gzip.headers["content-encoding"]).toBe("gzip");
+    expect(zlib.gunzipSync(gzip.rawPayload).toString()).toBe(plain.body);
+
+    expect(plain.headers["content-encoding"]).toBeUndefined();
+  });
+
+  it("picks up a reseed after the revalidation interval, with a new ETag", async () => {
+    // A reseed reassigns every city id; a list kept forever would make players
+    // submit ids that now point at different cities.
+    vi.useFakeTimers();
+    try {
+      const before = await get();
+      prisma.city.findMany.mockResolvedValue([{ id: 2751, name: "Toronto", province: "Ontario", aliases: [] }]);
+      prisma.city.aggregate.mockResolvedValue(fingerprint(1, 2751));
+
+      expect((await get()).headers.etag).toBe(before.headers.etag);
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+      const after = await get({ "if-none-match": before.headers.etag as string });
+
+      expect(after.statusCode).toBe(200);
+      expect(after.headers.etag).not.toBe(before.headers.etag);
+      expect(after.json()[0].id).toBe(2751);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("only checks a fingerprint when the list has not changed", async () => {
+    vi.useFakeTimers();
+    try {
+      await get();
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+      expect((await get()).statusCode).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(prisma.city.aggregate).toHaveBeenCalledTimes(2);
+    expect(prisma.city.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps serving the list when the database drops after it loaded", async () => {
+    vi.useFakeTimers();
+    try {
+      const before = await get();
+      prisma.city.aggregate.mockRejectedValue(new Error("ECONNREFUSED"));
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+      const during = await get();
+      expect(during.statusCode).toBe(200);
+      expect(during.body).toBe(before.body);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -238,7 +346,7 @@ describe("error handling", () => {
   });
 
   it("keeps the same shape for a failure in any route", async () => {
-    listCities.mockRejectedValue(new Error("pool exhausted"));
+    prisma.city.findMany.mockRejectedValue(new Error("pool exhausted"));
     const res = await app.inject({ method: "GET", url: "/api/cities" });
     expect(res.statusCode).toBe(500);
     expect(res.json().code).toBe("INTERNAL");
@@ -334,6 +442,26 @@ describe("serving the web app on the same origin", () => {
     const res = await served.inject({ method: "POST", url: "/some/deep/link", payload: {} });
     expect(res.statusCode).toBe(404);
     expect(res.json().code).toBe("NOT_FOUND");
+  });
+
+  it("compresses large static assets such as the province outlines", async () => {
+    const outlines = JSON.stringify({
+      type: "FeatureCollection",
+      features: Array.from({ length: 200 }, (_, i) => ({
+        type: "Feature",
+        properties: { name: `Province ${i}` },
+        geometry: { type: "Polygon", coordinates: [[[-79.1 - i, 43.6], [-79.2, 43.7 + i], [-79.1 - i, 43.6]]] },
+      })),
+    });
+    fs.writeFileSync(path.join(webRoot, "canada-provinces.geojson"), outlines);
+
+    const res = await served.inject({
+      method: "GET", url: "/canada-provinces.geojson", headers: { "accept-encoding": "br, gzip" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-encoding"]).toBe("br");
+    expect(res.rawPayload.length).toBeLessThan(outlines.length / 3);
+    expect(zlib.brotliDecompressSync(res.rawPayload).toString()).toBe(outlines);
   });
 
   it("still serves the API when it is also serving the front end", async () => {
