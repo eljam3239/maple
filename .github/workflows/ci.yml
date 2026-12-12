@@ -5,15 +5,22 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only token. Nothing here writes to the repository, and an explicit block
+# keeps it that way even if the repository default is ever loosened.
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to commit SHAs, not tags: a tag can be moved to
+      # different code, a SHA cannot. Dependabot proposes updates.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: pnpm
@@ -32,3 +39,32 @@ jobs:
 
       # Catches anything that typechecks but will not bundle.
       - run: pnpm --filter web build
+
+  # The production image is otherwise only ever built by `fly deploy`, so a
+  # broken Dockerfile, or a regression in what the image contains, would first
+  # show up mid-deploy. No registry, no secrets: build it and inspect it.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - run: docker build -t maple:ci .
+
+      - name: Runs as a non-root user
+        run: test "$(docker run --rm maple:ci id -u)" != 0
+
+      # .pnpmfile.cjs keeps it out; without it pnpm installs the CLI (and
+      # Studio, pglite, Effect, React, TypeScript...) even with --prod.
+      - name: Ships without the Prisma CLI
+        run: docker run --rm maple:ci sh -c '! ls /app/node_modules/.pnpm | grep -E "^(prisma|typescript)@"'
+
+      # Booting proves the pruned install still has everything the server
+      # imports; it gets as far as the database config and must stop there,
+      # because there is no CA.
+      - name: Refuses to start without a database CA
+        run: |
+          set +e
+          out=$(docker run --rm -e DATABASE_URL=postgresql://u:p@db.invalid/maple maple:ci 2>&1)
+          code=$?
+          echo "$out"
+          test "$code" != 0 && echo "$out" | grep -q "Refusing to start in production without a database CA"

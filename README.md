@@ -65,7 +65,7 @@ minutes, so it does not need a restart afterwards.
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | PostgreSQL connection string. Required. |
-| `PGSSLROOTCERT` | Path to the database's CA certificate. Without it (or `DATABASE_CA_CERT`) the connection is encrypted but the server's identity is **not verified**, and the API logs a warning at startup. |
+| `PGSSLROOTCERT` | Path to the database's CA certificate. Without it (or `DATABASE_CA_CERT`) the connection is encrypted but the server's identity is **not verified**: in development the API logs a warning, and with `NODE_ENV=production` it refuses to start. |
 | `DATABASE_CA_CERT` | The CA certificate inline as PEM, for hosts that only take env vars. |
 | `DATABASE_POOL_MAX` | Connections in the pool (default 10). Budget it against your database's limit and the number of instances you run. |
 | `ADMIN_DATABASE_URL` | Connection string with DDL rights, used by migrations and the seed. `DATABASE_URL` is used if unset. |
@@ -172,9 +172,16 @@ Secrets the app needs, set with `fly secrets set`:
 | Secret | Value |
 |---|---|
 | `DATABASE_URL` | The `maple_app` pooler connection string |
-| `DATABASE_CA_CERT` | Contents of the Supabase CA certificate, inline (`fly secrets set DATABASE_CA_CERT="$(cat prod-ca-2021.crt)"`) |
+| `DATABASE_CA_CERT` | Contents of the Supabase CA certificate, inline (`fly secrets set DATABASE_CA_CERT="$(cat prod-ca-2021.crt)"`). Required: the image runs with `NODE_ENV=production`, so without it the app exits at boot rather than connect unverified. |
 
 `PORT` and `WEB_ROOT` are already set in `fly.toml`.
+
+The image runs as the unprivileged `node` user and sends a strict
+Content-Security-Policy (see `apps/api/src/app.ts`), so a new third-party
+script, style, font or API origin has to be added there to load. Its Node
+base image is pinned by digest; Dependabot proposes a new digest when
+`node:22-slim` is rebuilt, and merging that and redeploying is how Node and
+Debian security fixes reach production.
 
 ## Credits
 

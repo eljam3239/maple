@@ -59,7 +59,7 @@ apps/
 packages/
   types/index.ts          Shared API contract: MAX_GUESSES, GuessResponse, CityRef, PlayerStats
 Dockerfile, fly.toml      One image serving API + built web app; Fly region yyz
-.github/workflows/ci.yml  generate -> typecheck -> lint -> test -> web build
+.github/workflows/ci.yml  generate -> typecheck -> lint -> test -> web build; builds and inspects the image
 ```
 
 ## Terminology

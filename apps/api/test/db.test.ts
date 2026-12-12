@@ -1,0 +1,52 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { sslConfig } from "../src/db";
+
+const REMOTE = "postgresql://maple_app:pw@db.example.com:5432/postgres";
+const PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  vi.resetModules();
+});
+
+describe("database TLS", () => {
+  it("verifies the server certificate when a CA is supplied", () => {
+    expect(sslConfig({ DATABASE_URL: REMOTE, DATABASE_CA_CERT: PEM, NODE_ENV: "production" }))
+      .toEqual({ ca: PEM, rejectUnauthorized: true });
+  });
+
+  it("refuses to run unverified in production, so a forgotten CA secret cannot go unnoticed", () => {
+    expect(() => sslConfig({ DATABASE_URL: REMOTE, NODE_ENV: "production" }))
+      .toThrow(/Refusing to start in production without a database CA/);
+    // An empty secret is as good as a missing one.
+    expect(() => sslConfig({ DATABASE_URL: REMOTE, DATABASE_CA_CERT: "", PGSSLROOTCERT: "", NODE_ENV: "production" }))
+      .toThrow(/DATABASE_CA_CERT/);
+  });
+
+  it("still lets development connect unverified, with a warning", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(sslConfig({ DATABASE_URL: REMOTE, NODE_ENV: "development" }))
+      .toEqual({ rejectUnauthorized: false });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("NOT verifying"));
+  });
+
+  it("honours an explicit sslmode=disable for a local database, in any environment", () => {
+    const local = "postgresql://postgres:pw@localhost:5432/maple?sslmode=disable";
+    expect(sslConfig({ DATABASE_URL: local, NODE_ENV: "production" })).toBe(false);
+  });
+
+  it("fails the server at startup, not at the first query", async () => {
+    // db.ts builds the pool when it is imported, which server.ts does before
+    // listening, so a misconfigured machine crashes on boot and fails its
+    // health check instead of serving players and erroring later.
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("DATABASE_URL", REMOTE);
+    vi.stubEnv("DATABASE_CA_CERT", "");
+    vi.stubEnv("PGSSLROOTCERT", "");
+    // Outside production db.ts caches its client on globalThis (for dev
+    // reloads), and the import at the top of this file already filled it.
+    delete (globalThis as { prisma?: unknown }).prisma;
+    await expect(import("../src/db")).rejects.toThrow(/Refusing to start/);
+  });
+});
