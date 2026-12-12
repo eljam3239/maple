@@ -14,7 +14,13 @@ export type GameErrorCode =
   | "SESSION_COMPLETED"
   | "NO_GUESSES_REMAINING"
   | "CITY_NOT_FOUND"
-  | "MISSING_FIELDS";
+  | "MISSING_FIELDS"
+  // The body is malformed: a wrong type, an id not shaped like one of ours, or
+  // an unexpected field. Raised by the route schemas in app.ts.
+  | "INVALID_REQUEST"
+  // The player id is well formed but unknown. The client should mint a fresh
+  // one through /api/player rather than expect the server to adopt this one.
+  | "PLAYER_NOT_FOUND";
 
 export class GameError extends Error {
   constructor(

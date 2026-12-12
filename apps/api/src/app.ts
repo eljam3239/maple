@@ -1,7 +1,13 @@
 import fs from "node:fs";
+import { isIP } from "node:net";
 import path from "node:path";
-import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
-import rateLimit from "@fastify/rate-limit";
+import Fastify, {
+  type FastifyError,
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from "fastify";
+import rateLimit, { normalizeIP } from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import { GameError } from "./errors";
 import { prisma } from "./db";
@@ -20,6 +26,66 @@ export interface BuildOptions {
 }
 
 /**
+ * The address to rate limit a request by.
+ *
+ * Fly's edge proxy terminates every connection and sets `Fly-Client-IP` to
+ * "the IP address of the client from the perspective of Fly Proxy"
+ * (docs.fly.io/networking/request-headers). The limiter used to key on the
+ * first `X-Forwarded-For` entry instead, which is whatever the client chooses:
+ * a random value per request got a fresh bucket every time, so neither limit
+ * held at all. Fly's docs do not spell out that a client-sent `Fly-Client-IP`
+ * is replaced, so after a deploy, send one request with a made-up value and
+ * check that `x-ratelimit-remaining` keeps counting down your real bucket.
+ *
+ * Without the header (local runs, tests) the socket address is the client.
+ * A header that is not an IP address is ignored rather than trusted as a key.
+ *
+ * IPv6 addresses are grouped by /64, as the plugin's default key generator
+ * does (it skips that step when a custom generator is supplied): one
+ * subscriber is typically handed a whole /64, so per-address buckets would let
+ * a single client rotate through billions of them.
+ */
+export function clientKey(req: FastifyRequest): string {
+  const header = req.headers["fly-client-ip"];
+  const flyIp = typeof header === "string" ? header.trim() : "";
+  return normalizeIP(isIP(flyIp) ? flyIp : req.ip);
+}
+
+// The shape of every id this API hands out: Prisma's cuid(), a "c" followed by
+// lowercase base-36 (25 characters today). Validating it keeps arbitrary
+// strings, up to the 1 MB body limit, out of queries and indexes. Change it if
+// the id default in schema.prisma ever changes.
+const ID = { type: "string", pattern: "^c[a-z0-9]{20,32}$" } as const;
+
+// Request bodies. `additionalProperties: false` (with removeAdditional off,
+// below) rejects anything unexpected, and the types stop a JSON object posing
+// as an id: `{"cityId": {"in": [1, 2]}}` used to reach Prisma as a filter.
+// No `type` on the player body: the web app posts with no body at all, which
+// `type: "object"` would reject. A body that is an object must still be empty.
+const playerBody = { additionalProperties: false } as const;
+
+const sessionBody = {
+  type: "object",
+  additionalProperties: false,
+  required: ["playerId"],
+  properties: { playerId: ID },
+} as const;
+
+const guessBody = {
+  type: "object",
+  additionalProperties: false,
+  required: ["sessionId"],
+  // A guess names its city by id (from the autocomplete) or by name.
+  anyOf: [{ required: ["cityId"] }, { required: ["city"] }],
+  properties: {
+    sessionId: ID,
+    // City.id is a Postgres integer, so anything past its range is not a city.
+    cityId: { type: "integer", minimum: 1, maximum: 2147483647 },
+    city: { type: "string", minLength: 1, maxLength: 100 },
+  },
+} as const;
+
+/**
  * Build the server without listening on a port.
  *
  * Separated from `server.ts` so tests can drive the real routes, plugins and
@@ -28,7 +94,18 @@ export interface BuildOptions {
 export async function buildApp(options: BuildOptions = {}): Promise<FastifyInstance> {
   const { logger = true, webRoot = process.env.WEB_ROOT } = options;
 
-  const app = Fastify({ logger });
+  const app = Fastify({
+    logger,
+    ajv: {
+      customOptions: {
+        // Fastify's defaults silently strip unknown fields and coerce types
+        // ("7" becomes 7, true becomes 1). Reject instead, so a schema means
+        // exactly what it says.
+        removeAdditional: false,
+        coerceTypes: false,
+      },
+    },
+  });
 
   /**
    * Turn a thrown error into a response.
@@ -48,17 +125,38 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
 
   // Blunt per-IP ceiling. The game is anonymous, so there is no better key than
   // the address; the limit is set well above what a person clicking through a
-  // puzzle can reach.
+  // puzzle can reach. The buckets live in this process's memory, so running N
+  // machines multiplies every limit by N.
   await app.register(rateLimit, {
     max: 120,
     timeWindow: "1 minute",
-    // Trust the proxy's client address — behind a host's load balancer every
-    // request otherwise shares one source IP and the limit becomes global.
-    keyGenerator: (req) =>
-      (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() ?? req.ip,
+    keyGenerator: clientKey,
+    // Carry a stable code, like every other API error, so the web app can
+    // show a translated message instead of the plugin's English text.
+    errorResponseBuilder: (_req, ctx) =>
+      Object.assign(new Error(`Rate limit exceeded, retry in ${ctx.after}`), {
+        statusCode: ctx.statusCode,
+        code: "RATE_LIMITED",
+      }),
   });
 
   await app.register(async (api) => {
+    // A body that fails its route schema becomes a GameError, so it gets the
+    // same {code, error} shape as every other rejection. A missing field keeps
+    // its long-standing code; anything else (wrong type, malformed id, extra
+    // field) is INVALID_REQUEST. Other errors, such as the rate limiter's
+    // 429, go on to Fastify's default handler.
+    api.setErrorHandler((err: FastifyError, _req, res) => {
+      if (!err.validation) throw err;
+      const missing = err.validation.some((e) => e.keyword === "required");
+      return fail(
+        res,
+        missing
+          ? new GameError("MISSING_FIELDS", "Missing required fields")
+          : new GameError("INVALID_REQUEST", "Invalid request body"),
+      );
+    });
+
     // Health, and incidentally the keep-alive. Supabase pauses Free Plan
     // projects after ~7 days of low activity, and a paused project has to be
     // restored by hand from the dashboard — so the game would simply be down
@@ -99,6 +197,7 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
     // the one endpoint where a script can grow the database unboundedly.
     api.post("/player", {
       config: { rateLimit: { max: 5, timeWindow: "1 hour" } },
+      schema: { body: playerBody },
     }, async (req, res) => {
       try {
         res.send(await createPlayer());
@@ -107,32 +206,21 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
       }
     });
 
-    api.post("/session", async (req, res) => {
+    api.post<{ Body: { playerId: string } }>("/session", {
+      schema: { body: sessionBody },
+    }, async (req, res) => {
       try {
-        const { playerId } = req.body as { playerId?: string };
-
-        if (!playerId) {
-          throw new GameError("MISSING_FIELDS", "Missing playerId");
-        }
-
-        res.send(await getOrCreateSession(playerId));
+        res.send(await getOrCreateSession(req.body.playerId));
       } catch (err) {
         return fail(res, err);
       }
     });
 
-    api.post("/guess", async (req, res) => {
+    api.post<{ Body: { sessionId: string; cityId?: number; city?: string } }>("/guess", {
+      schema: { body: guessBody },
+    }, async (req, res) => {
       try {
-        const { sessionId, cityId, city } = req.body as {
-          sessionId?: string;
-          cityId?: number;
-          city?: string;
-        };
-
-        if (!sessionId || (cityId === undefined && !city)) {
-          throw new GameError("MISSING_FIELDS", "Missing sessionId or city");
-        }
-
+        const { sessionId, cityId, city } = req.body;
         res.send(await evaluateGuess(sessionId, { cityId, cityName: city }));
       } catch (err) {
         return fail(res, err);
