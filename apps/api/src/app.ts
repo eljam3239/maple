@@ -206,10 +206,7 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
     // its copy blindly: a reseed reassigns city ids, and a stale list would
     // submit guesses for the wrong cities. An unchanged list costs a bodiless
     // 304 rather than the whole list again.
-    const cityList = createCityListCache({
-      onStaleServed: (err) =>
-        app.log.error({ err }, "could not revalidate the city list; serving the cached copy"),
-    });
+    const cityList = createCityListCache();
 
     api.get("/cities", async (req, res) => {
       try {

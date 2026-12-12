@@ -175,15 +175,21 @@ describe("GET /api/cities", () => {
     expect(prisma.city.findMany).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps serving the list when the database drops after it loaded", async () => {
+  it("returns a generic 500 when revalidation fails, then recovers on the next request", async () => {
     vi.useFakeTimers();
     try {
       const before = await get();
-      prisma.city.aggregate.mockRejectedValue(new Error("ECONNREFUSED"));
+      prisma.city.aggregate.mockRejectedValueOnce(new Error("ECONNREFUSED"));
       vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+
       const during = await get();
-      expect(during.statusCode).toBe(200);
-      expect(during.body).toBe(before.body);
+      expect(during.statusCode).toBe(500);
+      expect(during.json()).toEqual({ code: "INTERNAL", error: expect.any(String) });
+      expect(during.body).not.toContain("ECONNREFUSED");
+
+      const after = await get();
+      expect(after.statusCode).toBe(200);
+      expect(after.body).toBe(before.body);
     } finally {
       vi.useRealTimers();
     }

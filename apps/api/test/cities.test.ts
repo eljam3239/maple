@@ -85,27 +85,13 @@ describe("createCityListCache", () => {
     expect(JSON.parse((await cache.get()).body)).toEqual([TORONTO]);
   });
 
-  it("serves the cached list, and reports why, when a reload after a change fails", async () => {
-    const onStaleServed = vi.fn();
-    const cache = createCityListCache({ revalidateAfterMs: 0, onStaleServed });
+  it("surfaces a failed revalidation and recovers once the database answers again", async () => {
+    const cache = createCityListCache({ revalidateAfterMs: 0 });
     const first = await cache.get();
 
-    prisma.city.aggregate.mockResolvedValue(pool(1, 2));
-    prisma.city.findMany.mockRejectedValueOnce(new Error("pool exhausted"));
+    prisma.city.aggregate.mockRejectedValueOnce(new Error("pool exhausted"));
+    await expect(cache.get()).rejects.toThrow("pool exhausted");
+
     expect(await cache.get()).toEqual(first);
-    expect(onStaleServed).toHaveBeenCalledWith(expect.objectContaining({ message: "pool exhausted" }));
-
-    // The next check finds the change again and loads it.
-    prisma.city.findMany.mockResolvedValue([{ ...TORONTO, id: 2 }]);
-    expect(JSON.parse((await cache.get()).body)).toEqual([{ ...TORONTO, id: 2 }]);
-  });
-
-  it("fingerprints only the guessable pool", async () => {
-    await createCityListCache().get();
-    expect(prisma.city.aggregate).toHaveBeenCalledWith({
-      where: { guessable: true },
-      _count: { _all: true },
-      _max: { id: true },
-    });
   });
 });

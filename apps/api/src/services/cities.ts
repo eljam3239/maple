@@ -25,8 +25,6 @@ export interface CityList {
 export interface CityListCacheOptions {
   /** How long a loaded list is served before the database is asked whether it changed. */
   revalidateAfterMs?: number;
-  /** Called when a check fails and the cached list is served instead. */
-  onStaleServed?: (err: unknown) => void;
 }
 
 export interface CityListCache {
@@ -56,7 +54,7 @@ export interface CityListCache {
  * truth, at the cost of one query per machine per boot.
  */
 export function createCityListCache(options: CityListCacheOptions = {}): CityListCache {
-  const { revalidateAfterMs = 5 * 60 * 1000, onStaleServed } = options;
+  const { revalidateAfterMs = 5 * 60 * 1000 } = options;
 
   let cached: { list: CityList; fingerprint: string; checkedAt: number } | undefined;
   // Concurrent requests share one database round-trip rather than each
@@ -64,30 +62,21 @@ export function createCityListCache(options: CityListCacheOptions = {}): CityLis
   let inFlight: Promise<CityList> | undefined;
 
   async function refresh(): Promise<CityList> {
-    try {
-      const fingerprint = await poolFingerprint();
-      if (cached && cached.fingerprint === fingerprint) {
-        cached.checkedAt = Date.now();
-        return cached.list;
-      }
-
-      const cities = await listCities();
-      const body = JSON.stringify(cities);
-      const list = { body, etag: strongEtag(body) };
-
-      // An empty pool only happens mid-seed (the rows are deleted before the
-      // new ones are inserted) or on an unseeded database. Caching it would
-      // keep autocomplete empty for minutes after the seed finishes.
-      if (cities.length > 0) cached = { list, fingerprint, checkedAt: Date.now() };
-      return list;
-    } catch (err) {
-      // Once a list has loaded, a database outage must not take autocomplete
-      // down with it: serve what we have and try again after the interval.
-      if (!cached) throw err;
+    const fingerprint = await poolFingerprint();
+    if (cached && cached.fingerprint === fingerprint) {
       cached.checkedAt = Date.now();
-      onStaleServed?.(err);
       return cached.list;
     }
+
+    const cities = await listCities();
+    const body = JSON.stringify(cities);
+    const list = { body, etag: strongEtag(body) };
+
+    // An empty pool only happens mid-seed (the rows are deleted before the
+    // new ones are inserted) or on an unseeded database. Caching it would
+    // keep autocomplete empty for minutes after the seed finishes.
+    if (cities.length > 0) cached = { list, fingerprint, checkedAt: Date.now() };
+    return list;
   }
 
   return {
