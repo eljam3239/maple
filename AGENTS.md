@@ -95,9 +95,9 @@ Dockerfile, fly.toml      One image serving API + built web app; Fly region yyz
 ### A round of play
 
 1. The web app loads `/canada-provinces.geojson` and `GET /api/cities` (the guessable pool, ordered by population).
-2. `getOrCreatePlayerId()` in `App.tsx` reads `maple-playerId` from localStorage, or calls `POST /api/player` (rate-limited to 5/hour/IP because each call writes a row).
+2. `startSession()` in `App.tsx` reads `maple-playerId` from localStorage, or calls `POST /api/player` (rate-limited to 5/hour/IP because each call writes a row).
 3. `POST /api/session {playerId}` calls `getOrCreateSession`.
-   That creates the player row if the id is unknown, ensures today's puzzle exists, and either creates a session or restores the existing one with its guesses re-derived against the target.
+   That rejects an unknown player id with `PLAYER_NOT_FOUND` (the web app then mints a fresh player and retries once), ensures today's puzzle exists, and either creates a session or restores the existing one with its guesses re-derived against the target.
    A completed session also returns `answer`, so a reload after finishing shows the result without popping the modal again.
 4. `POST /api/guess {sessionId, cityId}` (or `city` by name as a fallback) calls `evaluateGuess`.
    It rejects completed sessions and over-limit guesses, resolves the city (by id, or case-insensitively by name or alias via raw SQL, with the most populous winning), computes the hints, stores the guess, and on game over marks the session completed and attaches `answer` and `stats`.
