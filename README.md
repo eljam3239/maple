@@ -57,6 +57,8 @@ The web dev server proxies `/api/*` to the API, so both need to be running.
 `pnpm seed` is destructive — it deletes every guess, session and daily puzzle
 and reassigns city ids. It refuses to run against a database that already has
 game sessions; `SEED_FORCE=1` overrides that.
+A running API keeps the city list in memory and notices a reseed within five
+minutes, so it does not need a restart afterwards.
 
 ### Environment
 
@@ -133,6 +135,9 @@ What they are mostly there to protect:
 - **Streaks.** Enough date arithmetic to be worth pinning down: a streak alive
   from yesterday, one broken by a loss rather than an absent day, and the
   longest run ever.
+- **The city list stays off the database's egress bill.** It is read once per
+  machine rather than once per page load, revalidated with an ETag, compressed,
+  and still picked up again after a reseed.
 - **Both languages stay complete.** French is asserted to implement every key
   English defines, with the same value shape.
 
