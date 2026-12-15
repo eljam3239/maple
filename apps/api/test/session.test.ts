@@ -58,16 +58,42 @@ describe("getOrCreateSession — a first visit", () => {
     expect(res.answer).toBeUndefined();
   });
 
-  it("registers a player it has never seen before", async () => {
+  it("refuses an unknown player id rather than adopting it", async () => {
+    // Adopting any id let a script write unlimited Player and GameSession rows
+    // past /api/player's rate limit, and put every client that sent the same
+    // id into one shared game.
     prisma.player.findUnique.mockResolvedValue(null);
-    prisma.gameSession.findUnique.mockResolvedValue(null);
-    prisma.gameSession.create.mockResolvedValue({ id: "s1", puzzleDate: PUZZLE_DATE });
 
-    await getOrCreateSession("returning-from-localstorage");
-
-    expect(prisma.player.create).toHaveBeenCalledWith({
-      data: { id: "returning-from-localstorage" },
+    await expect(getOrCreateSession("cnotaplayerweissuedever1")).rejects.toMatchObject({
+      code: "PLAYER_NOT_FOUND",
     });
+    expect(prisma.player.create).not.toHaveBeenCalled();
+    expect(prisma.gameSession.create).not.toHaveBeenCalled();
+  });
+
+  it("hands parallel first visits the one session that won the race", async () => {
+    // Several requests miss the lookup, one insert wins, and the others hit
+    // the (player, date) unique constraint. They must not fail.
+    const winner = {
+      id: "s-winner", puzzleDate: PUZZLE_DATE, targetCityId: TORONTO.id,
+      completed: false, guesses: [],
+    };
+    prisma.gameSession.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce(winner);
+    prisma.gameSession.create.mockRejectedValue(
+      Object.assign(new Error("Unique constraint failed"), { code: "P2002" }),
+    );
+
+    const res = await getOrCreateSession("p1");
+
+    expect(res).toMatchObject({ sessionId: "s-winner", completed: false, guesses: [] });
+    expect(res.answer).toBeUndefined();
+  });
+
+  it("still fails on a create error that is not that race", async () => {
+    prisma.gameSession.findUnique.mockResolvedValue(null);
+    prisma.gameSession.create.mockRejectedValue(new Error("connection reset"));
+
+    await expect(getOrCreateSession("p1")).rejects.toThrow("connection reset");
   });
 
   it("does not re-create a player it already knows", async () => {

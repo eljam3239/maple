@@ -14,7 +14,7 @@ const STORAGE_KEY = 'maple-lang'
 // Prior choice wins; otherwise fall to the browser's language if it's French,
 // else English. localStorage may throw in locked-down/privacy browsers, so the
 // read is guarded — identity/streak storage has the same fragility (see
-// getOrCreatePlayerId), and language just defaults cleanly if it's unavailable.
+// readPlayerId in App.tsx), and language just defaults cleanly if it's unavailable.
 function initialLang(): Lang {
   try {
     const stored = localStorage.getItem(STORAGE_KEY)
