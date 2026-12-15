@@ -39,7 +39,22 @@ describe("database TLS", () => {
   it("refuses sslmode=disable in production, so the connection is never unencrypted there", () => {
     const remote = `${REMOTE}?sslmode=disable`;
     expect(() => sslConfig({ DATABASE_URL: remote, DATABASE_CA_CERT: PEM, NODE_ENV: "production" }))
-      .toThrow(/Refusing to start in production with sslmode=disable in DATABASE_URL/);
+      .toThrow(/Refusing to start in production with sslmode in DATABASE_URL/);
+  });
+
+  it("refuses sslmode=no-verify in production even with a CA, since pg would let it switch verification off", () => {
+    expect(() => sslConfig({ DATABASE_URL: `${REMOTE}?sslmode=no-verify`, DATABASE_CA_CERT: PEM, NODE_ENV: "production" }))
+      .toThrow(/with sslmode in DATABASE_URL.*Remove sslmode from DATABASE_URL/);
+  });
+
+  it("refuses sslrootcert in the production URL, so the CA comes only from DATABASE_CA_CERT or PGSSLROOTCERT", () => {
+    expect(() => sslConfig({ DATABASE_URL: `${REMOTE}?sslrootcert=/tmp/ca.pem`, DATABASE_CA_CERT: PEM, NODE_ENV: "production" }))
+      .toThrow(/with sslrootcert in DATABASE_URL/);
+  });
+
+  it("still verifies a plain production URL that has a CA", () => {
+    expect(sslConfig({ DATABASE_URL: `${REMOTE}?application_name=maple`, DATABASE_CA_CERT: PEM, NODE_ENV: "production" }))
+      .toEqual({ ca: PEM, rejectUnauthorized: true });
   });
 
   it("fails the server at startup, not at the first query", async () => {

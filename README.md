@@ -75,8 +75,10 @@ minutes, so it does not need a restart afterwards.
 On Supabase the CA comes from Project Settings → Database → SSL Configuration.
 Its certificate is issued by a private Supabase CA that Node does not trust by
 default, so `sslmode=require` in the URL fails; supply the CA instead. For a
-local database with no TLS at all, put `?sslmode=disable` in `DATABASE_URL`
-(refused with `NODE_ENV=production`).
+local database with no TLS at all, put `?sslmode=disable` in `DATABASE_URL`.
+With `NODE_ENV=production` the API refuses to start if `DATABASE_URL` carries
+any TLS parameter (`sslmode`, `sslrootcert`, `uselibpqcompat`, ...), because
+node-postgres would apply it over the verified CA config.
 
 ### Least-privilege database role
 

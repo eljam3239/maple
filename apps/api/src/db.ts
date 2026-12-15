@@ -25,24 +25,30 @@ import { PrismaPg } from "@prisma/adapter-pg";
  * certificate.
  *
  * `?sslmode=disable` in DATABASE_URL turns TLS off entirely, for local
- * databases that do not offer it. Production refuses it too: unencrypted is
- * worse than unverified, and a local-only URL has no business in a host secret.
+ * databases that do not offer it. Production refuses it, and every other TLS
+ * parameter in DATABASE_URL (`ssl`, `sslmode`, `sslrootcert`, `sslcert`,
+ * `sslkey`, `sslnegotiation`, `uselibpqcompat`): node-postgres applies them
+ * over the config built here, so `sslmode=no-verify`, the usual workaround for
+ * Supabase's certificate error, would quietly turn verification back off.
+ * There, TLS is configured only by DATABASE_CA_CERT or PGSSLROOTCERT.
  */
 export function sslConfig(env: NodeJS.ProcessEnv = process.env) {
   // Explicit opt-out for databases that don't speak TLS at all - a local
   // Postgres in Docker, say. Without this the pool refuses to connect to them
   // with "The server does not support SSL connections".
-  const url = env.DATABASE_URL;
-  if (url && new URL(url).searchParams.get("sslmode") === "disable") {
-    if (env.NODE_ENV === "production") {
-      throw new Error(
-        "[db] Refusing to start in production with sslmode=disable in " +
-          "DATABASE_URL: the database connection must use verified TLS. Remove " +
-          "sslmode=disable and set DATABASE_CA_CERT or PGSSLROOTCERT.",
-      );
+  const params = env.DATABASE_URL ? new URL(env.DATABASE_URL).searchParams : new URLSearchParams();
+  if (env.NODE_ENV === "production") {
+    for (const name of params.keys()) {
+      if (name.startsWith("ssl") || name === "uselibpqcompat") {
+        throw new Error(
+          `[db] Refusing to start in production with ${name} in DATABASE_URL: ` +
+            "the database connection must use verified TLS, which is configured " +
+            `by DATABASE_CA_CERT or PGSSLROOTCERT. Remove ${name} from DATABASE_URL.`,
+        );
+      }
     }
-    return false;
   }
+  if (params.get("sslmode") === "disable") return false;
 
   const inline = env.DATABASE_CA_CERT;
   const certPath = env.PGSSLROOTCERT;
