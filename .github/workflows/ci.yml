@@ -58,9 +58,9 @@ jobs:
       - name: Ships without the Prisma CLI
         run: docker run --rm maple:ci sh -c 'test -d /app/node_modules/.pnpm && ! ls /app/node_modules/.pnpm | grep -E "^(prisma|typescript)@"'
 
-      # Booting proves the pruned install still has everything the server
-      # imports; it gets as far as the database config and must stop there,
-      # because there is no CA.
+      # Booting proves the pruned install has the server's third-party
+      # dependencies; it gets as far as the database config and must stop
+      # there, because there is no CA.
       - name: Refuses to start without a database CA
         run: |
           set +e

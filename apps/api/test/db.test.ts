@@ -39,7 +39,7 @@ describe("database TLS", () => {
   it("refuses sslmode=disable in production, so the connection is never unencrypted there", () => {
     const remote = `${REMOTE}?sslmode=disable`;
     expect(() => sslConfig({ DATABASE_URL: remote, DATABASE_CA_CERT: PEM, NODE_ENV: "production" }))
-      .toThrow(/Refusing to start in production with sslmode=disable/);
+      .toThrow(/Refusing to start in production with sslmode=disable in DATABASE_URL/);
   });
 
   it("fails the server at startup, not at the first query", async () => {

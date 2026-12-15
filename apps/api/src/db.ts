@@ -36,8 +36,9 @@ export function sslConfig(env: NodeJS.ProcessEnv = process.env) {
   if (url && new URL(url).searchParams.get("sslmode") === "disable") {
     if (env.NODE_ENV === "production") {
       throw new Error(
-        "[db] Refusing to start in production with sslmode=disable: the " +
-          "database connection must use verified TLS.",
+        "[db] Refusing to start in production with sslmode=disable in " +
+          "DATABASE_URL: the database connection must use verified TLS. Remove " +
+          "sslmode=disable and set DATABASE_CA_CERT or PGSSLROOTCERT.",
       );
     }
     return false;
