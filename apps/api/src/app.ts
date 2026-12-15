@@ -8,6 +8,7 @@ import Fastify, {
   type FastifyRequest,
 } from "fastify";
 import compress from "@fastify/compress";
+import helmet from "@fastify/helmet";
 import rateLimit, { normalizeIP } from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import { GameError } from "./errors";
@@ -106,6 +107,11 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
         coerceTypes: false,
       },
     },
+    // Fastify's default is 0, no limit at all: a client that sends headers and
+    // then trickles (or never sends) the body holds a socket and its memory
+    // forever. Every real request here is a few hundred bytes, so 30 seconds is
+    // generous for the slowest phone connection and still bounds the damage.
+    requestTimeout: 30_000,
   });
 
   /**
@@ -123,6 +129,40 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
     app.log.error(err);
     return res.status(500).send({ code: "INTERNAL", error: "Something went wrong" });
   }
+
+  // Security headers on every response, API and static files alike.
+  //
+  // The CSP allows only same-origin scripts, styles, data and images (plus
+  // data: images), because that is all the app loads: no CDNs, fonts,
+  // analytics or inline scripts. It was checked against the production build
+  // by playing a full game in a browser with no CSP violations. React's style
+  // props go through the CSSOM rather than inline style attributes, so
+  // style-src 'self' does not break them. Adding a third-party resource means
+  // adding its origin here.
+  //
+  // frame-ancestors 'none' (plus X-Frame-Options for older browsers) stops the
+  // game being framed for clickjacking. HSTS is redundant on fly.dev, which is
+  // preloaded through .dev, but protects a custom domain if one is added.
+  await app.register(helmet, {
+    contentSecurityPolicy: {
+      useDefaults: false,
+      directives: {
+        defaultSrc: ["'none'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'"],
+        imgSrc: ["'self'", "data:"],
+        connectSrc: ["'self'"],
+        fontSrc: ["'self'"],
+        manifestSrc: ["'self'"],
+        baseUri: ["'none'"],
+        formAction: ["'none'"],
+        objectSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+      },
+    },
+    xFrameOptions: { action: "deny" },
+    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+  });
 
   // Blunt per-IP ceiling. The game is anonymous, so there is no better key than
   // the address; the limit is set well above what a person clicking through a

@@ -16,29 +16,57 @@ import { PrismaPg } from "@prisma/adapter-pg";
  * Configuration) and point PGSSLROOTCERT at the file, or paste the PEM into
  * DATABASE_CA_CERT for hosts that only take environment variables.
  *
- * Without a CA we still negotiate TLS, but cannot verify who we are talking to:
- * that stops passive snooping, not an active man-in-the-middle. It is a
- * stopgap, so it warns.
+ * Without a CA we can still negotiate TLS, but cannot verify who we are
+ * talking to: that stops passive snooping, not an active man-in-the-middle,
+ * who would see the password and every query. In development that is a
+ * convenience, so it warns. In production it refuses to start: the CA lives in
+ * a host secret that is easy to forget, and a missing one used to mean nothing
+ * more than a log line nobody reads, while the app quietly accepted any
+ * certificate.
  *
  * `?sslmode=disable` in DATABASE_URL turns TLS off entirely, for local
- * databases that do not offer it. Never use it against a remote server.
+ * databases that do not offer it. Production refuses it, and every other TLS
+ * parameter in DATABASE_URL (`ssl`, `sslmode`, `sslrootcert`, `sslcert`,
+ * `sslkey`, `sslnegotiation`, `uselibpqcompat`): node-postgres applies them
+ * over the config built here, so `sslmode=no-verify`, the usual workaround for
+ * Supabase's certificate error, would quietly turn verification back off.
+ * There, TLS is configured only by DATABASE_CA_CERT or PGSSLROOTCERT.
  */
-function sslConfig() {
-  // Explicit opt-out for databases that don't speak TLS at all — a local
+export function sslConfig(env: NodeJS.ProcessEnv = process.env) {
+  // Explicit opt-out for databases that don't speak TLS at all - a local
   // Postgres in Docker, say. Without this the pool refuses to connect to them
   // with "The server does not support SSL connections".
-  const url = process.env.DATABASE_URL;
-  if (url && new URL(url).searchParams.get("sslmode") === "disable") return false;
+  const params = env.DATABASE_URL ? new URL(env.DATABASE_URL).searchParams : new URLSearchParams();
+  if (env.NODE_ENV === "production") {
+    for (const name of params.keys()) {
+      if (name.startsWith("ssl") || name === "uselibpqcompat") {
+        throw new Error(
+          `[db] Refusing to start in production with ${name} in DATABASE_URL: ` +
+            "the database connection must use verified TLS, which is configured " +
+            `by DATABASE_CA_CERT or PGSSLROOTCERT. Remove ${name} from DATABASE_URL.`,
+        );
+      }
+    }
+  }
+  if (params.get("sslmode") === "disable") return false;
 
-  const inline = process.env.DATABASE_CA_CERT;
-  const certPath = process.env.PGSSLROOTCERT;
+  const inline = env.DATABASE_CA_CERT;
+  const certPath = env.PGSSLROOTCERT;
   const ca = inline || (certPath ? fs.readFileSync(certPath, "utf8") : undefined);
 
   if (ca) return { ca, rejectUnauthorized: true };
 
+  if (env.NODE_ENV === "production") {
+    throw new Error(
+      "[db] Refusing to start in production without a database CA: set " +
+        "DATABASE_CA_CERT (the PEM itself) or PGSSLROOTCERT (a path to it), so " +
+        "the server certificate is verified.",
+    );
+  }
+
   console.warn(
     "[db] No DATABASE_CA_CERT or PGSSLROOTCERT set: connecting over TLS but " +
-      "NOT verifying the server certificate. Set one before production.",
+      "NOT verifying the server certificate. Production refuses to start like this.",
   );
   return { rejectUnauthorized: false };
 }

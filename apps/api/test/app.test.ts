@@ -417,6 +417,39 @@ describe("rate limiting", () => {
   });
 });
 
+describe("security headers", () => {
+  // The policy that was verified against the production build in a browser.
+  // Loosening it should be a deliberate edit here, not a side effect.
+  const CSP =
+    "default-src 'none';script-src 'self';style-src 'self';img-src 'self' data:;" +
+    "connect-src 'self';font-src 'self';manifest-src 'self';base-uri 'none';" +
+    "form-action 'none';object-src 'none';frame-ancestors 'none'";
+
+  it("sends a strict CSP and the hardening headers on API responses", async () => {
+    const res = await app.inject({ method: "GET", url: "/api/health" });
+    expect(res.headers["content-security-policy"]).toBe(CSP);
+    expect(res.headers["strict-transport-security"]).toMatch(/max-age=\d+/);
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["x-frame-options"]).toBe("DENY");
+    expect(res.headers["referrer-policy"]).toBe("strict-origin-when-cross-origin");
+  });
+
+  it("sends them on errors too, which come from a different code path", async () => {
+    prisma.city.findMany.mockRejectedValue(new Error("pool exhausted"));
+    const res = await app.inject({ method: "GET", url: "/api/cities" });
+    expect(res.statusCode).toBe(500);
+    expect(res.headers["content-security-policy"]).toBe(CSP);
+  });
+});
+
+describe("slow clients", () => {
+  it("bounds how long a request may take to arrive, so a stalled body cannot hold a socket forever", () => {
+    // Fastify's default is 0, meaning no limit. This is the Node server's own
+    // setting, which is what actually answers a stalled request with a 408.
+    expect(app.server.requestTimeout).toBe(30_000);
+  });
+});
+
 describe("serving the web app on the same origin", () => {
   let webRoot: string;
   let served: FastifyInstance;
@@ -468,6 +501,15 @@ describe("serving the web app on the same origin", () => {
     expect(res.headers["content-encoding"]).toBe("br");
     expect(res.rawPayload.length).toBeLessThan(outlines.length / 3);
     expect(zlib.brotliDecompressSync(res.rawPayload).toString()).toBe(outlines);
+  });
+
+  it("sends the security headers with the page and the SPA fallback", async () => {
+    for (const url of ["/", "/index.html", "/some/deep/link"]) {
+      const res = await served.inject({ method: "GET", url });
+      expect(res.statusCode).toBe(200);
+      expect(res.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+      expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    }
   });
 
   it("still serves the API when it is also serving the front end", async () => {

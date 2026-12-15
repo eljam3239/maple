@@ -1,0 +1,42 @@
+# Proposes dependency updates as pull requests, so nothing goes stale silently.
+# Nothing auto-merges: CI runs on each PR, and someone still has to merge and
+# redeploy, because production only changes on `fly deploy`.
+#
+# Security updates (enabled in the repository settings) open PRs as soon as an
+# advisory lands, regardless of the schedule and cooldown below.
+version: 2
+updates:
+  # The pnpm workspace: one lockfile at the root covers apps/* and packages/*.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    # Let a release age a week before proposing it. Most malicious npm
+    # publishes are caught and pulled within days.
+    cooldown:
+      default-days: 7
+    groups:
+      # Minor and patch bumps in one PR a week; majors get a PR each, since
+      # they are the ones that need reading.
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  # The base image in Dockerfile, pinned by digest. This keeps the digest
+  # current as node:22-slim is rebuilt for Node and Debian security releases.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Moving to a new Node major is a deliberate change (CI's node-version
+      # and the engines in README move with it), not a routine bump.
+      - dependency-name: node
+        update-types: [version-update:semver-major]
+
+  # The actions in .github/workflows, pinned by commit SHA.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
