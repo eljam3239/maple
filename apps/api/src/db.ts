@@ -25,16 +25,23 @@ import { PrismaPg } from "@prisma/adapter-pg";
  * certificate.
  *
  * `?sslmode=disable` in DATABASE_URL turns TLS off entirely, for local
- * databases that do not offer it. Never use it against a remote server. It is
- * allowed in production because it has to be written into the URL on purpose,
- * which is the opposite of forgetting a secret.
+ * databases that do not offer it. Production refuses it too: unencrypted is
+ * worse than unverified, and a local-only URL has no business in a host secret.
  */
 export function sslConfig(env: NodeJS.ProcessEnv = process.env) {
   // Explicit opt-out for databases that don't speak TLS at all - a local
   // Postgres in Docker, say. Without this the pool refuses to connect to them
   // with "The server does not support SSL connections".
   const url = env.DATABASE_URL;
-  if (url && new URL(url).searchParams.get("sslmode") === "disable") return false;
+  if (url && new URL(url).searchParams.get("sslmode") === "disable") {
+    if (env.NODE_ENV === "production") {
+      throw new Error(
+        "[db] Refusing to start in production with sslmode=disable: the " +
+          "database connection must use verified TLS.",
+      );
+    }
+    return false;
+  }
 
   const inline = env.DATABASE_CA_CERT;
   const certPath = env.PGSSLROOTCERT;

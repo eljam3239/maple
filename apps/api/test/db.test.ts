@@ -31,9 +31,15 @@ describe("database TLS", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("NOT verifying"));
   });
 
-  it("honours an explicit sslmode=disable for a local database, in any environment", () => {
+  it("honours an explicit sslmode=disable for a local database outside production", () => {
     const local = "postgresql://postgres:pw@localhost:5432/maple?sslmode=disable";
-    expect(sslConfig({ DATABASE_URL: local, NODE_ENV: "production" })).toBe(false);
+    expect(sslConfig({ DATABASE_URL: local, NODE_ENV: "development" })).toBe(false);
+  });
+
+  it("refuses sslmode=disable in production, so the connection is never unencrypted there", () => {
+    const remote = `${REMOTE}?sslmode=disable`;
+    expect(() => sslConfig({ DATABASE_URL: remote, DATABASE_CA_CERT: PEM, NODE_ENV: "production" }))
+      .toThrow(/Refusing to start in production with sslmode=disable/);
   });
 
   it("fails the server at startup, not at the first query", async () => {
@@ -47,6 +53,7 @@ describe("database TLS", () => {
     // Outside production db.ts caches its client on globalThis (for dev
     // reloads), and the import at the top of this file already filled it.
     delete (globalThis as { prisma?: unknown }).prisma;
+    vi.resetModules();
     await expect(import("../src/db")).rejects.toThrow(/Refusing to start/);
   });
 });

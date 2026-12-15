@@ -75,7 +75,8 @@ minutes, so it does not need a restart afterwards.
 On Supabase the CA comes from Project Settings → Database → SSL Configuration.
 Its certificate is issued by a private Supabase CA that Node does not trust by
 default, so `sslmode=require` in the URL fails; supply the CA instead. For a
-local database with no TLS at all, put `?sslmode=disable` in `DATABASE_URL`.
+local database with no TLS at all, put `?sslmode=disable` in `DATABASE_URL`
+(refused with `NODE_ENV=production`).
 
 ### Least-privilege database role
 
