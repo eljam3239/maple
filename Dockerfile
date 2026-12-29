@@ -7,7 +7,7 @@
 # at all. The digest makes every base-image change a visible commit, and
 # Dependabot (.github/dependabot.yml) proposes one whenever the tag moves. Keep
 # the tag in front of the digest: it is what Dependabot reads to stay on Node 22.
-FROM node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS base
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS base
 RUN corepack enable
 WORKDIR /app
 
